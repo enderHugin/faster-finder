@@ -54,6 +54,24 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
+# Nombres y extensiones editables
+assert ff.parse_names(" DCIM, Cámara ;  Mis fotos ") == ["DCIM", "Cámara", "Mis fotos"]
+assert ff.parse_exts("JPG, .mp4  mov;;") == [".jpg", ".mp4", ".mov"]
+assert ff.parse_exts(" . , ") == []
+ff.apply_settings(["Mis Fotos"], [".jpg"])
+assert ff.NAMES == {"mis fotos"} and ff.EXTENSIONS == {".jpg"}
+tmp2 = tempfile.mkdtemp(prefix="ff_ext_")
+try:
+    d = os.path.join(tmp2, "Mis Fotos")
+    os.makedirs(d)
+    open(os.path.join(d, "a.JPG"), "wb").write(b"x" * 10)
+    open(os.path.join(d, "b.mp4"), "wb").write(b"y" * 99)
+    st2 = ff.folder_stats(d)
+    assert len(st2["cts"]) == 1 and st2["size"] == 10, "solo debe contar .jpg"
+finally:
+    shutil.rmtree(tmp2, ignore_errors=True)
+ff.apply_settings(ff.DEFAULT_NAMES, [])
+
 # Arranque real de la interfaz si hay display (en Windows siempre lo hay)
 display_ok = os.name == "nt" or bool(os.environ.get("DISPLAY"))
 if display_ok:

@@ -28,8 +28,8 @@ from tkinter import ttk, filedialog, messagebox
 # APP_PACK sube en cada versión que cambie el programa: es lo que compara la actualización.
 # ---------------------------------------------------------------------------
 APP_NAME = "Faster Finder"
-APP_VERSION = "2026.11.07"
-APP_PACK = 2
+APP_VERSION = "2026.12.06"
+APP_PACK = 3
 UPDATE_BASE = "https://enderhugin.github.io/faster-finder/dl/"
 APP_FILE = os.path.abspath(__file__)
 HERE = os.path.dirname(APP_FILE)
@@ -37,10 +37,51 @@ UPDATE_STATE = os.path.join(HERE, "actualizacion.json")
 UPDATE_BACKUPS = os.path.join(HERE, "backups_programa")
 UPDATE_FILE = "faster_finder.py"
 
-NAMES = {
-    "dcim", "camara", "cámara", "camera",
-    "video", "videos", "vídeo"
-}
+SETTINGS_FILE = os.path.join(HERE, "ajustes.json")
+DEFAULT_NAMES = ["dcim", "camara", "cámara", "camera", "video", "videos", "vídeo"]
+
+# Lo que se busca. Se rellenan al arrancar y cada vez que pulsas Iniciar.
+NAMES = set()        # nombres de carpeta (en minúsculas)
+EXTENSIONS = set()   # extensiones de archivo con punto, p. ej. ".jpg". Vacío = todas.
+
+
+def parse_names(text):
+    return [x.strip() for x in re.split(r"[,;]", text) if x.strip()]
+
+
+def parse_exts(text):
+    out = []
+    for x in re.split(r"[,;\s]+", text):
+        x = x.strip().lstrip(".").lower()
+        if x:
+            out.append("." + x)
+    return out
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    names = data.get("nombres") if isinstance(data, dict) else None
+    exts = data.get("extensiones") if isinstance(data, dict) else None
+    return list(names or DEFAULT_NAMES), list(exts or [])
+
+
+def save_settings(names, exts):
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"nombres": names, "extensiones": exts}, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def apply_settings(names, exts):
+    NAMES.clear()
+    NAMES.update(n.casefold() for n in names)
+    EXTENSIONS.clear()
+    EXTENSIONS.update(e.lower() for e in exts)
 
 # Campo de fecha por el que se filtra (fecha del contenido) y su etiqueta en pantalla
 FIELD_NONE = "Sin filtro"
@@ -58,6 +99,8 @@ COLUMNS = [
     ("c_contenido", "Contenido: creado (desde → hasta)", 265, "w", True),
     ("m_contenido", "Contenido: modificado (desde → hasta)", 265, "w", True),
 ]
+STATS_THREADS = 8           # hilos que calculan fechas de contenido en paralelo
+REFRESH_SECONDS = 1.0       # cada cuánto se redibuja la lista mientras llegan resultados
 PRESET_DAYS = {"Últimos 7 días": 7, "Últimos 30 días": 30, "Últimos 365 días": 365}
 
 events = queue.Queue()      # hacia la interfaz: found / stats / done / update_*
@@ -122,7 +165,6 @@ def worker():
 
                             if entry.name.casefold() in NAMES:
                                 events.put(("found", path))
-                                stats_q.put(path)
 
                             tasks.put(path)
 
@@ -145,7 +187,6 @@ def scan_coordinator(roots, count):
                 root
             )).casefold() in NAMES:
                 events.put(("found", root))
-                stats_q.put(root)
 
             tasks.put(root)
 
@@ -187,6 +228,8 @@ def folder_stats(path):
                             if not _is_link(entry.stat(follow_symlinks=False)):
                                 pending.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
+                            if EXTENSIONS and os.path.splitext(entry.name)[1].lower() not in EXTENSIONS:
+                                continue
                             s = entry.stat(follow_symlinks=False)
                             cts.append(s.st_ctime)
                             mts.append(s.st_mtime)
@@ -502,6 +545,9 @@ def update_spawn_restart(delay=3):
 # Interfaz
 # ---------------------------------------------------------------------------
 
+apply_settings(*load_settings())
+
+
 class App:
     DATE_COLS = {"creada", "modificada", "c_contenido", "m_contenido"}
 
@@ -515,7 +561,7 @@ class App:
         self.auto_update = tk.BooleanVar(value=bool(update_state().get("auto", False)))
         self._styles()
         self._build()
-        for _ in range(2):
+        for _ in range(STATS_THREADS):
             threading.Thread(target=stats_worker, daemon=True).start()
         root.after(100, self.poll)
         root.after(2000, lambda: self.check_updates(False))  # comprobación silenciosa al abrir
@@ -593,6 +639,25 @@ class App:
         self.btn_start.grid(row=0, column=2, padx=(6, 4))
         self.btn_stop = ttk.Button(srch, text="Detener", command=self.stop_search)
         self.btn_stop.grid(row=0, column=3)
+
+        # Qué buscar (editable)
+        what = ttk.LabelFrame(outer, text=" Qué buscar ", padding=10)
+        what.pack(fill="x", pady=(12, 0))
+        names, exts = load_settings()
+        ttk.Label(what, text="Nombres de carpeta").grid(row=0, column=0, sticky="w")
+        self.names_var = tk.StringVar(value=", ".join(names))
+        ne = ttk.Entry(what, textvariable=self.names_var)
+        ne.grid(row=0, column=1, sticky="ew", padx=6)
+        ne.bind("<Return>", lambda e: self.start_search())
+        ttk.Button(what, text="Restablecer", command=self.reset_what).grid(row=0, column=2, sticky="w")
+        ttk.Label(what, text="Extensiones de archivo").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.exts_var = tk.StringVar(value=", ".join(exts))
+        xe = ttk.Entry(what, textvariable=self.exts_var)
+        xe.grid(row=1, column=1, sticky="ew", padx=6, pady=(6, 0))
+        xe.bind("<Return>", lambda e: self.start_search())
+        ttk.Label(what, text="separadas por comas · vacío = todas",
+                  style="Muted.TLabel").grid(row=1, column=2, sticky="w", pady=(6, 0))
+        what.columnconfigure(1, weight=1)
 
         # Filtro de fechas
         dates = ttk.LabelFrame(outer, text=" Filtrar por fecha del contenido ", padding=10)
@@ -729,6 +794,14 @@ class App:
         except ValueError:
             count = 8
 
+        names = parse_names(self.names_var.get())
+        if not names:
+            messagebox.showerror(APP_NAME, "Escribe al menos un nombre de carpeta.")
+            return
+        exts = parse_exts(self.exts_var.get())
+        apply_settings(names, exts)
+        save_settings(names, exts)
+
         self.records.clear()
         self.tree.delete(*self.tree.get_children())
         stop_event.clear()
@@ -737,6 +810,10 @@ class App:
         self.set_status("Buscando…")
         self.dirty = True
         threading.Thread(target=scan_coordinator, args=(roots, count), daemon=True).start()
+
+    def reset_what(self):
+        self.names_var.set(", ".join(DEFAULT_NAMES))
+        self.exts_var.set("")
 
     def stop_search(self):
         if running:
@@ -858,7 +935,10 @@ class App:
                 elif kind == "done":
                     running = False
                     self._set_busy(False)
-                    self.set_status("Búsqueda finalizada")
+                    # 2.ª fase: con los nombres ya listados, calcular las fechas de su contenido
+                    for path in self.records:
+                        stats_q.put(path)
+                    self.set_status("Búsqueda finalizada · calculando fechas…" if self.records else "Búsqueda finalizada")
                     self.dirty = True
 
                 elif kind == "update_check":
@@ -878,7 +958,7 @@ class App:
         except queue.Empty:
             pass
 
-        if self.dirty and time.monotonic() - self.last_refresh > 0.3:
+        if self.dirty and time.monotonic() - self.last_refresh > REFRESH_SECONDS:
             self.refresh()
         elif not running and stats_q.unfinished_tasks == 0 and self.count_lbl.cget("text").count("calculando"):
             self._update_counts(len(self.tree.get_children()))
